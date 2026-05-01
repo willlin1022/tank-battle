@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>坦克大战 - Battle City</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{
+  background:#1a1a2e;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  min-height:100vh;
+  font-family:'Courier New',monospace;
+  user-select:none
+}
+#wrapper{
+  background:#16213e;
+  padding:20px;
+  border-radius:10px;
+  box-shadow:0 0 40px rgba(0,0,0,.6)
+}
+#header{
+  display:flex;
+  justify-content:space-between;
+  margin-bottom:10px;
+  color:#e0e0e0;
+  font-size:15px;
+  font-weight:bold
+}
+#header div{padding:5px 12px;border-radius:4px;background:#0f3460}
+#header .val{color:#4CAF50}
+#canvas{
+  display:block;
+  border:2px solid #0f3460;
+  border-radius:4px;
+  background:#2d2d2d
+}
+#footer{
+  margin-top:12px;
+  color:#666;
+  text-align:center;
+  font-size:13px;
+  line-height:1.8
+}
+kbd{
+  background:#0f3460;
+  color:#ccc;
+  padding:2px 7px;
+  border-radius:3px;
+  font-size:12px;
+  font-family:inherit
+}
+</style>
+</head>
+<body>
+<div id="wrapper">
+  <div id="header">
+    <div>SCORE <span class="val" id="scoreDisplay">0</span></div>
+    <div>LIVES <span class="val" id="livesDisplay">3</span></div>
+    <div>ENEMY <span class="val" id="enemyDisplay">0</span></div>
+    <div>LEVEL <span class="val" id="levelDisplay">1</span></div>
+  </div>
+  <canvas id="canvas" width="520" height="520"></canvas>
+  <div id="footer">
+    <kbd>&uarr;</kbd><kbd>&darr;</kbd><kbd>&larr;</kbd><kbd>&rarr;</kbd> 移动&nbsp;&nbsp;
+    <kbd>Space</kbd> 射击&nbsp;&nbsp;
+    <kbd>Enter</kbd> 重新开始
+  </div>
+</div>
+<script>
+// ============ CONSTANTS ============
+const CELL=40,COLS=13,ROWS=13,W=COLS*CELL,H=ROWS*CELL;
+const TS=34,BS=6,PS=2,ES=1.2,BSPD=5;
+const P_COOLDOWN=12,E_COOLDOWN=40;
+const D={UP:0,RIGHT:1,DOWN:2,LEFT:3};
+const DX=[0,1,0,-1],DY=[-1,0,1,0];
+const T={EMPTY:0,BRICK:1,STEEL:2};
+
+// ============ MAP ============
+const BASE_MAP=[
+  [0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,1,0,1,0,1,0,1,0,1,0,1,0],
+  [0,1,0,1,0,1,0,1,0,1,0,1,0],
+  [0,1,0,1,0,1,2,1,0,1,0,1,0],
+  [0,1,0,1,0,1,0,1,0,1,0,1,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,1,0,1,0,1,0,1,0,1,0,1,0],
+  [0,1,0,1,0,1,0,1,0,1,0,1,0],
+  [0,1,0,1,0,1,2,1,0,1,0,1,0],
+  [0,1,0,1,0,1,0,1,0,1,0,1,0],
+  [0,0,0,0,0,0,0,0,0,0,0,0,0],
+  [0,0,0,0,0,1,1,1,0,0,0,0,0],
+  [0,0,0,0,0,1,0,1,0,0,0,0,0]
+];
+const BASE={gx:6,gy:12};
+
+// ============ UTILITY ============
+const rand=(min,max)=>Math.random()*(max-min)+min;
+const rectHit=(a,b)=>a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y;
+
+// ============ EXPLOSION ============
+class Explosion{
+  constructor(x,y,big){
+    this.x=x;this.y=y;
+    this.r=big?24:12;
+    this.maxR=this.r;
+    this.life=1;
+  }
+  update(){
+    this.r+=2;
+    this.life-=0.04;
+    return this.life>0;
+  }
+  draw(ctx){
+    ctx.globalAlpha=Math.max(0,this.life);
+    const grad=ctx.createRadialGradient(this.x,this.y,0,this.x,this.y,this.r);
+    grad.addColorStop(0,`hsl(40,100%,${50+30*this.life}%)`);
+    grad.addColorStop(0.5,`hsl(20,100%,${40*this.life}%)`);
+    grad.addColorStop(1,'rgba(100,0,0,0)');
+    ctx.fillStyle=grad;
+    ctx.beginPath();
+    ctx.arc(this.x,this.y,this.r,0,Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha=1;
+  }
+}
+
+// ============ BULLET ============
+class Bullet{
+  constructor(x,y,dir,isPlayer){
+    this.x=x;this.y=y;
+    this.w=BS;this.h=BS;
+    this.dir=dir;
+    this.speed=BSPD;
+    this.isPlayer=isPlayer;
+    this.alive=true;
+    this.trail=[];
+  }
+  update(game){
+    this.trail.push({x:this.x,y:this.y});
+    if(this.trail.length>6)this.trail.shift();
+    this.x+=DX[this.dir]*this.speed;
+    this.y+=DY[this.dir]*this.speed;
+    if(this.x<0||this.x+this.w>W||this.y<0||this.y+this.h>H){
+      this.alive=false;return;
+    }
+    const bx=this.x,by=this.y;
+    // wall collision
+    const c1=Math.floor(bx/CELL),c2=Math.floor((bx+this.w-1)/CELL);
+    const r1=Math.floor(by/CELL),r2=Math.floor((by+this.h-1)/CELL);
+    for(let r=r1;r<=r2;r++)for(let c=c1;c<=c2;c++){
+      if(r<0||r>=ROWS||c<0||c>=COLS)continue;
+      if(game.map[r][c]===T.BRICK){
+        game.map[r][c]=T.EMPTY;
+        this.alive=false;
+        game.explosions.push(new Explosion(c*CELL+CELL/2,r*CELL+CELL/2,false));
+        return;
+      }
+      if(game.map[r][c]===T.STEEL){
+        this.alive=false;
+        game.explosions.push(new Explosion(c*CELL+CELL/2,r*CELL+CELL/2,false));
+        return;
+      }
+    }
+    // base collision
+    if(rectHit(this,{x:BASE.gx*CELL,y:BASE.gy*CELL,w:CELL,h:CELL})){
+      this.alive=false;
+      game.baseAlive=false;
+      game.explosions.push(new Explosion(BASE.gx*CELL+CELL/2,BASE.gy*CELL+CELL/2,true));
+    }
+    // tank collision
+    const targets=this.isPlayer?game.enemies:[game.player];
+    for(const t of targets){
+      if(!t.alive)continue;
+      if(rectHit(this,{x:t.x,y:t.y,w:TS,h:TS})){
+        this.alive=false;
+        t.hit(game);
+        return;
+      }
+    }
+    // bullet-bullet collision
+    for(const b of game.bullets){
+      if(b===this||!b.alive||b.isPlayer===this.isPlayer)continue;
+      if(rectHit(this,{x:b.x,y:b.y,w:b.w,h:b.h})){
+        this.alive=false;b.alive=false;
+        game.explosions.push(new Explosion((this.x+b.x)/2,(this.y+b.y)/2,false));
+        return;
+      }
+    }
+  }
+  draw(ctx){
+    for(let i=0;i<this.trail.length;i++){
+      const a=i/this.trail.length*0.4;
+      ctx.fillStyle=`rgba(255,200,50,${a})`;
+      const s=2+i*0.5;
+      ctx.fillRect(this.trail[i].x-s/2,this.trail[i].y-s/2,s,s);
+    }
+    ctx.fillStyle=this.isPlayer?'#ffeb3b':'#ff6b6b';
+    ctx.fillRect(this.x,this.y,this.w,this.h);
+    ctx.fillStyle='#fff';
+    ctx.fillRect(this.x+1,this.y+1,this.w-2,this.h-2);
+  }
+}
+
+// ============ TANK ============
+class Tank{
+  constructor(x,y,dir,isPlayer,speed){
+    this.x=x;this.y=y;
+    this.w=TS;this.h=TS;
+    this.dir=dir;
+    this.speed=speed;
+    this.isPlayer=isPlayer;
+    this.alive=true;
+    this.cooldown=0;
+    this.moveTimer=isPlayer?0:60+rand(0,60);
+    this.lastDir=dir;
+    this.flashTimer=0;
+  }
+  get cx(){return this.x+TS/2}
+  get cy(){return this.y+TS/2}
+
+  move(game){
+    if(!this.alive)return;
+    const nx=this.x+DX[this.dir]*this.speed;
+    const ny=this.y+DY[this.dir]*this.speed;
+    const rect={x:nx,y:ny,w:TS,h:TS};
+    // boundary
+    if(nx<0||nx+TS>W||ny<0||ny+TS>H)return;
+    // walls
+    const r1=Math.floor(ny/CELL),r2=Math.floor((ny+TS-1)/CELL);
+    const c1=Math.floor(nx/CELL),c2=Math.floor((nx+TS-1)/CELL);
+    for(let r=r1;r<=r2;r++)for(let c=c1;c<=c2;c++){
+      if(r<0||r>=ROWS||c<0||c>=COLS)continue;
+      if(game.map[r][c]!==T.EMPTY)return;
+    }
+    // base
+    if(rectHit(rect,{x:BASE.gx*CELL,y:BASE.gy*CELL,w:CELL,h:CELL}))return;
+    // other tanks
+    const others=this.isPlayer?game.enemies:[game.player,...game.enemies.filter(e=>e!==this)];
+    for(const t of others){
+      if(!t.alive)continue;
+      if(rectHit(rect,{x:t.x,y:t.y,w:TS,h:TS}))return;
+    }
+    this.x=nx;this.y=ny;
+  }
+
+  shoot(game){
+    if(!this.alive||this.cooldown>0)return;
+    this.cooldown=this.isPlayer?P_COOLDOWN:E_COOLDOWN;
+    const cx=this.cx-BS/2,cy=this.cy-BS/2;
+    let bx=cx+DX[this.dir]*(TS/2),by=cy+DY[this.dir]*(TS/2);
+    // clamp
+    bx=Math.max(0,Math.min(W-BS,bx));
+    by=Math.max(0,Math.min(H-BS,by));
+    const b=new Bullet(bx,by,this.dir,this.isPlayer);
+    game.bullets.push(b);
+  }
+
+  updateAI(game){
+    if(!this.alive||this.isPlayer)return;
+    // blocked check
+    let blocked=false;
+    const nx=this.x+DX[this.dir]*this.speed*2;
+    const ny=this.y+DY[this.dir]*this.speed*2;
+    if(nx<0||nx+TS>W||ny<0||ny+TS>H)blocked=true;
+    else{
+      const rect={x:nx,y:ny,w:TS,h:TS};
+      const r1=Math.floor(ny/CELL),r2=Math.floor((ny+TS-1)/CELL);
+      const c1=Math.floor(nx/CELL),c2=Math.floor((nx+TS-1)/CELL);
+      for(let r=r1;r<=r2;r++)for(let c=c1;c<=c2;c++){
+        if(r<0||r>=ROWS||c<0||c>=COLS)continue;
+        if(game.map[r][c]!==T.EMPTY){blocked=true;break;}
+      }
+      if(!blocked&&rectHit(rect,{x:game.player.x,y:game.player.y,w:TS,h:TS}))blocked=true;
+    }
+    this.moveTimer--;
+    if(this.moveTimer<=0||blocked){
+      this.changeDirection(game);
+      this.moveTimer=40+rand(0,80);
+    }
+    this.move(game);
+    // shoot
+    this.cooldown--;
+    if(this.cooldown<=0&&Math.random()<0.015){
+      this.shoot(game);
+    }
+  }
+
+  changeDirection(game){
+    const dirs=[D.UP,D.DOWN,D.LEFT,D.RIGHT];
+    // bias toward player
+    if(Math.random()<0.3){
+      const dx=game.player.cx-this.cx;
+      const dy=game.player.cy-this.cy;
+      if(Math.abs(dx)>Math.abs(dy))this.dir=dx>0?D.RIGHT:D.LEFT;
+      else this.dir=dy>0?D.DOWN:D.UP;
+      return;
+    }
+    let tries=0;
+    do{
+      this.dir=dirs[Math.floor(rand(0,4))];
+      tries++;
+    }while(tries<8&&this.dir===this.lastDir);
+    this.lastDir=this.dir;
+  }
+
+  hit(game){
+    this.alive=false;
+    game.explosions.push(new Explosion(this.cx,this.cy,true));
+    if(!this.isPlayer){
+      game.score+=100;
+      game.enemiesAlive--;
+      game.updateUI();
+    }else{
+      game.playerDeath();
+    }
+  }
+
+  draw(ctx){
+    if(!this.alive)return;
+    const cx=this.cx,cy=this.cy;
+    ctx.save();
+    ctx.translate(cx,cy);
+    ctx.rotate(this.dir*Math.PI/2);
+
+    // tracks
+    ctx.fillStyle=this.isPlayer?'#2e7d32':'#8e0000';
+    ctx.fillRect(-TS/2,-TS/2,5,TS);
+    ctx.fillRect(TS/2-5,-TS/2,5,TS);
+    // track detail
+    ctx.fillStyle=this.isPlayer?'#1b5e20':'#660000';
+    for(let i=-TS/2+3;i<TS/2-2;i+=6){
+      ctx.fillRect(-TS/2,i,5,3);
+      ctx.fillRect(TS/2-5,i,5,3);
+    }
+
+    // body
+    const bodyGrad=ctx.createLinearGradient(-TS/2,-TS/2,TS/2,TS/2);
+    if(this.isPlayer){
+      bodyGrad.addColorStop(0,'#66bb6a');
+      bodyGrad.addColorStop(1,'#388e3c');
+    }else{
+      bodyGrad.addColorStop(0,'#ef5350');
+      bodyGrad.addColorStop(1,'#c62828');
+    }
+    ctx.fillStyle=bodyGrad;
+    ctx.fillRect(-TS/2+5,-TS/2+4,TS-10,TS-8);
+
+    // turret circle
+    ctx.fillStyle=this.isPlayer?'#81c784':'#ff8a80';
+    ctx.beginPath();
+    ctx.arc(0,0,7,0,Math.PI*2);
+    ctx.fill();
+    ctx.strokeStyle=this.isPlayer?'#2e7d32':'#b71c1c';
+    ctx.lineWidth=2;
+    ctx.stroke();
+
+    // barrel
+    ctx.fillStyle=this.isPlayer?'#4caf50':'#e53935';
+    ctx.fillRect(-3,-TS/2-2,6,TS/2+1);
+    ctx.fillStyle=this.isPlayer?'#388e3c':'#b71c1c';
+    ctx.fillRect(-4,-TS/2-2,8,4);
+
+    ctx.restore();
+  }
+}
+
+// ============ GAME ============
+class Game{
+  constructor(){
+    this.canvas=document.getElementById('canvas');
+    this.ctx=this.canvas.getContext('2d');
+    this.map=[];
+    this.player=null;
+    this.enemies=[];
+    this.bullets=[];
+    this.explosions=[];
+    this.score=0;
+    this.lives=3;
+    this.level=1;
+    this.baseAlive=true;
+    this.enemiesAlive=0;
+    this.enemiesTotal=20;
+    this.enemiesSpawned=0;
+    this.spawnTimer=0;
+    this.state='playing'; // playing | over | win
+    this.keys={};
+    this.lastTime=0;
+    this.setupControls();
+    this.reset();
+    this.loop(0);
+  }
+
+  setupControls(){
+    document.addEventListener('keydown',e=>{
+      if(e.key==='Enter'&&(this.state==='over'||this.state==='win')){
+        this.reset();return;
+      }
+      this.keys[e.key]=true;
+      if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key))e.preventDefault();
+    });
+    document.addEventListener('keyup',e=>{
+      this.keys[e.key]=false;
+      if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key))e.preventDefault();
+    });
+  }
+
+  reset(){
+    this.map=BASE_MAP.map(r=>[...r]);
+    this.enemies=[];
+    this.bullets=[];
+    this.explosions=[];
+    this.score=0;
+    this.lives=3;
+    this.level=1;
+    this.baseAlive=true;
+    this.enemiesTotal=20;
+    this.enemiesSpawned=0;
+    this.enemiesAlive=0;
+    this.spawnTimer=0;
+    this.state='playing';
+    this.spawnPlayer();
+    this.spawnEnemy();
+    this.updateUI();
+  }
+
+  nextLevel(){
+    this.map=BASE_MAP.map(r=>[...r]);
+    this.enemies=[];
+    this.bullets=[];
+    this.explosions=[];
+    this.level++;
+    this.enemiesTotal=20+this.level*5;
+    this.enemiesSpawned=0;
+    this.enemiesAlive=0;
+    this.spawnTimer=0;
+    this.state='playing';
+    this.spawnPlayer();
+    this.spawnEnemy();
+    this.updateUI();
+  }
+
+  spawnPlayer(){
+    const cx=3*CELL+(CELL-TS)/2;
+    const cy=11*CELL+(CELL-TS)/2;
+    this.player=new Tank(cx,cy,D.UP,true,PS);
+  }
+
+  spawnEnemy(){
+    if(this.enemiesSpawned>=this.enemiesTotal)return;
+    if(this.enemiesAlive>=4)return;
+    const spawns=[{x:2*CELL+(CELL-TS)/2,y:3},{x:6*CELL+(CELL-TS)/2,y:3},{x:10*CELL+(CELL-TS)/2,y:3}];
+    // pick unused spawn
+    for(const s of spawns){
+      let taken=false;
+      for(const e of this.enemies){
+        if(!e.alive)continue;
+        if(Math.abs(e.x-s.x)<CELL&&Math.abs(e.y-s.y)<CELL){taken=true;break;}
+      }
+      if(taken)continue;
+      // check if spawn is clear of walls
+      let clear=true;
+      const r1=Math.floor(s.y/CELL),r2=Math.floor((s.y+TS-1)/CELL);
+      const c1=Math.floor(s.x/CELL),c2=Math.floor((s.x+TS-1)/CELL);
+      for(let r=r1;r<=r2;r++)for(let c=c1;c<=c2;c++){
+        if(r<0||r>=ROWS||c<0||c>=COLS)continue;
+        if(this.map[r][c]!==T.EMPTY){clear=false;break;}
+      }
+      if(!clear)continue;
+      const speed=ES+this.level*0.1;
+      const enemy=new Tank(s.x,s.y,D.DOWN,false,Math.min(speed,2.5));
+      this.enemies.push(enemy);
+      this.enemiesAlive++;
+      this.enemiesSpawned++;
+      this.updateUI();
+      return;
+    }
+  }
+
+  playerDeath(){
+    this.lives--;
+    this.updateUI();
+    if(this.lives<=0){
+      this.state='over';
+    }else{
+      setTimeout(()=>{
+        if(this.state!=='over')this.spawnPlayer();
+      },1000);
+    }
+  }
+
+  updateUI(){
+    document.getElementById('scoreDisplay').textContent=this.score;
+    document.getElementById('livesDisplay').textContent=this.lives;
+    document.getElementById('enemyDisplay').textContent=this.enemiesTotal-this.enemiesSpawned+this.enemiesAlive;
+    document.getElementById('levelDisplay').textContent=this.level;
+  }
+
+  update(){
+    if(this.state!=='playing')return;
+    // player input
+    if(this.player&&this.player.alive){
+      let moved=false;
+      if(this.keys['ArrowUp']||this.keys['w']||this.keys['W']){this.player.dir=D.UP;this.player.move(this);moved=true;}
+      else if(this.keys['ArrowDown']||this.keys['s']||this.keys['S']){this.player.dir=D.DOWN;this.player.move(this);moved=true;}
+      else if(this.keys['ArrowLeft']||this.keys['a']||this.keys['A']){this.player.dir=D.LEFT;this.player.move(this);moved=true;}
+      else if(this.keys['ArrowRight']||this.keys['d']||this.keys['D']){this.player.dir=D.RIGHT;this.player.move(this);moved=true;}
+      this.player.cooldown--;
+      if(this.keys[' ']||this.keys['Space'])this.player.shoot(this);
+    }
+    // enemy AI
+    for(const e of this.enemies)e.updateAI(this);
+    // bullets
+    for(const b of this.bullets)b.update(this);
+    this.bullets=this.bullets.filter(b=>b.alive);
+    // explosions
+    this.explosions=this.explosions.filter(e=>e.update());
+    // spawn
+    this.spawnTimer++;
+    if(this.spawnTimer>=120&&this.enemiesSpawned<this.enemiesTotal){
+      this.spawnEnemy();
+      this.spawnTimer=0;
+    }
+    // check win
+    if(this.enemiesSpawned>=this.enemiesTotal&&this.enemiesAlive<=0){
+      // check no alive enemies
+      let anyAlive=false;
+      for(const e of this.enemies)if(e.alive){anyAlive=true;break;}
+      if(!anyAlive)this.state='win';
+    }
+    // check game over
+    if(!this.baseAlive)this.state='over';
+    this.updateUI();
+  }
+
+  drawMap(){
+    const ctx=this.ctx;
+    for(let r=0;r<ROWS;r++)for(let c=0;c<COLS;c++){
+      const x=c*CELL,y=r*CELL;
+      if(this.map[r][c]===T.BRICK){
+        ctx.fillStyle='#8d6e63';
+        ctx.fillRect(x+1,y+1,CELL-2,CELL-2);
+        ctx.strokeStyle='#6d4c41';
+        ctx.lineWidth=1;
+        ctx.strokeRect(x+1,y+1,CELL-2,CELL-2);
+        // mortar lines
+        ctx.strokeStyle='#795548';
+        ctx.beginPath();
+        ctx.moveTo(x+CELL/2,y+1);ctx.lineTo(x+CELL/2,y+CELL-1);
+        ctx.moveTo(x+1,y+CELL/2);ctx.lineTo(x+CELL-1,y+CELL/2);
+        ctx.stroke();
+      }else if(this.map[r][c]===T.STEEL){
+        const g=ctx.createLinearGradient(x,y,x+CELL,y+CELL);
+        g.addColorStop(0,'#90a4ae');g.addColorStop(0.5,'#b0bec5');g.addColorStop(1,'#78909c');
+        ctx.fillStyle=g;
+        ctx.fillRect(x+1,y+1,CELL-2,CELL-2);
+        ctx.strokeStyle='#546e7a';
+        ctx.lineWidth=2;
+        ctx.strokeRect(x+1,y+1,CELL-2,CELL-2);
+        // rivets
+        ctx.fillStyle='#cfd8dc';
+        const rs=3;
+        [[x+4,y+4],[x+CELL-4,y+4],[x+4,y+CELL-4],[x+CELL-4,y+CELL-4]].forEach(([px,py])=>{
+          ctx.beginPath();ctx.arc(px,py,rs/2,0,Math.PI*2);ctx.fill();
+        });
+      }
+    }
+    // draw base
+    if(this.baseAlive){
+      const bx=BASE.gx*CELL,by=BASE.gy*CELL;
+      ctx.fillStyle='#ffd54f';
+      ctx.fillRect(bx+4,by+4,CELL-8,CELL-8);
+      ctx.fillStyle='#ff8f00';
+      ctx.font='bold 20px sans-serif';
+      ctx.textAlign='center';
+      ctx.textBaseline='middle';
+      ctx.fillText('⚜',bx+CELL/2,by+CELL/2+1);
+      ctx.fillStyle='#fff';
+      ctx.font='bold 18px sans-serif';
+      ctx.fillText('⚜',bx+CELL/2,by+CELL/2);
+    }else{
+      const bx=BASE.gx*CELL,by=BASE.gy*CELL;
+      ctx.fillStyle='#333';
+      ctx.fillRect(bx+4,by+4,CELL-8,CELL-8);
+      ctx.fillStyle='#666';
+      ctx.font='20px sans-serif';
+      ctx.textAlign='center';
+      ctx.textBaseline='middle';
+      ctx.fillText('✗',bx+CELL/2,by+CELL/2);
+    }
+  }
+
+  draw(){
+    const ctx=this.ctx;
+    ctx.fillStyle='#2d2d2d';
+    ctx.fillRect(0,0,W,H);
+    this.drawMap();
+    this.player&&this.player.draw(ctx);
+    for(const e of this.enemies)e.draw(ctx);
+    for(const b of this.bullets)b.draw(ctx);
+    for(const ex of this.explosions)ex.draw(ctx);
+    // overlay
+    if(this.state==='over'){
+      ctx.fillStyle='rgba(0,0,0,0.6)';
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle='#f44336';
+      ctx.font='bold 48px "Courier New",monospace';
+      ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.fillText('GAME OVER',W/2,H/2-20);
+      ctx.fillStyle='#ccc';
+      ctx.font='18px "Courier New",monospace';
+      ctx.fillText('拉 Enter 重新开始',W/2,H/2+40);
+    }else if(this.state==='win'){
+      ctx.fillStyle='rgba(0,0,0,0.6)';
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle='#4CAF50';
+      ctx.font='bold 48px "Courier New",monospace';
+      ctx.textAlign='center';ctx.textBaseline='middle';
+      ctx.fillText('VICTORY!',W/2,H/2-20);
+      ctx.fillStyle='#ccc';
+      ctx.font='18px "Courier New",monospace';
+      ctx.fillText('拉 Enter 进入下一关',W/2,H/2+40);
+    }
+  }
+
+  loop(timestamp){
+    this.update();
+    this.draw();
+    requestAnimationFrame(t=>this.loop(t));
+  }
+}
+
+// ============ START ============
+new Game();
+</script>
+</body>
+</html>
